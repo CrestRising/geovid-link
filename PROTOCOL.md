@@ -13,7 +13,7 @@ official Leica Ballistics app, for interoperability purposes.
 | | |
 |---|---|
 | Radio | Bluetooth 5.0 Low Energy |
-| Advertised name | `GPro<serial>` (e.g. `GPro123456`) |
+| Advertised name | `GPro<serial>` (e.g. `GPro123456`); after power-up sometimes `HG-<last 3 MAC bytes>` (e.g. `HG-A1B2C3`) |
 | Data service | `49535343-fe7d-4ae5-8fa9-9fafd205e455` (Microchip transparent UART) |
 | Host → device | characteristic `0000fff1-…` (write / write-without-response) |
 | Device → host | characteristic `0000fff2-…` (notify) |
@@ -65,6 +65,10 @@ def unlock_code(name):
 `GPro123456` → `1436608522`. After this the device switches to the plain ASCII
 protocol below.
 
+The hash must be computed from the name the device is advertising **right now**.
+The same unit may show up as `GPro<serial>` or as `HG-<mac>`, and a `:DU` computed
+from the other name locks the session again.
+
 ---
 
 ## ASCII messages
@@ -108,13 +112,13 @@ after the trigger:
 ```
 
 **`:LG`**: exact range in centimetres, then in display units (truncated).
-`0 cm` means no target.
+`0 cm` means no target. Treat this line as the authoritative range.
 
 **`:SL`**
 
 | Field | Example | Meaning |
 |---|---|---|
-| 0 | `13.36` | Range in display units (yards / metres per device setting). `0.00` = no target |
+| 0 | `13.36` | Range in display units. Can read `0.00` even on a hit in some device states, so use `:LG` |
 | 1–7 | `0,+0.00,+0.00,0.00,0,0,0` | Ballistic solution (zero unless a ballistic profile is loaded) |
 | 8 | `12.036` | Inclination, degrees (+ up). Valid even without a target |
 | 9 | `359.000` | Azimuth / compass heading, degrees. Valid even without a target |

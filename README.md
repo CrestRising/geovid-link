@@ -147,8 +147,11 @@ open shots.csv
 # Which Geovids are in range? (wake them with the range button first)
 .venv/bin/python geovid.py --list
 
-# Always connect to this pair from now on (saved in geovid.json)
+# Always connect to this pair from now on (saved in geovid.json, by name + address)
 .venv/bin/python geovid.py --use GPro123456
+
+# ...or remember it by the address shown in --list
+.venv/bin/python geovid.py --use 1A2B3C4D-0000-1111-2222-333344445555
 
 # Use a different pair just this once
 .venv/bin/python geovid.py --device GPro654321
@@ -238,7 +241,7 @@ asyncio.run(main())
 
 | API | Description |
 |---|---|
-| `Geovid(name="GPro123456")` | Pick a specific device (default: first Geovid found) |
+| `Geovid(name="GPro123456")` / `Geovid(address=...)` | Pick a specific device (default: first Geovid found) |
 | `await discover()` | List Geovids in range as `(name, address, rssi)` |
 | `await g.connect()` | Find, connect, and unlock the binoculars |
 | `await g.measure(timeout=5)` | Trigger a range and return the `Measurement` |
@@ -255,10 +258,11 @@ asyncio.run(main())
 or bonding. It never appears in macOS *System Settings → Bluetooth*, and there's
 nothing to "forget" there. Each time the app connects:
 
-1. It finds a device whose Bluetooth name starts with `GPro`. The number is the serial,
-   e.g. `GPro123456`.
-2. It connects and sends an unlock code calculated from that name (`:DU,<code>`).
-   Nothing is stored on the Mac or the binoculars.
+1. It finds the binoculars by their Bluetooth name. Normally that's `GPro<serial>`
+   (e.g. `GPro123456`), but right after they power up they can advertise as
+   `HG-<last 6 hex digits of the MAC>` (e.g. `HG-A1B2C3`) for a while. Both are recognized.
+2. It connects and sends an unlock code calculated from whatever name the binoculars
+   are using at that moment (`:DU,<code>`). Nothing is stored on the Mac or the binoculars.
 
 What that means in practice:
 
@@ -266,6 +270,7 @@ What that means in practice:
 |---|---|
 | **New / second pair of binoculars** | Nothing. Turn its `bt` on and run the app. The unlock code is worked out from the new name automatically. |
 | **Two pairs on at the same time** | Pick one: `--device GPro654321` (once) or `--use GPro654321` (remember it). Without that, the app takes whichever it finds first. `--list` shows what's in range. |
+| **Name keeps changing (`GPro…` / `HG-…`)** | Normal. `--use` remembers the device's Bluetooth address as well, so it's found under either name. You can also pass the address shown by `--list` to `--device` / `--use`. |
 | **"Re-pair"** | Not needed. If it won't connect, turn `bt` off and on again on the binoculars and press the range button. |
 | **"Delete" the current pair** | `--forget` clears the remembered device (deletes `geovid.json`). That's the only thing the app saves. |
 | **Binoculars still connected to your phone** | The Geovid accepts **one** phone/computer at a time. Close the Leica app on the phone or turn the phone's Bluetooth off. |
@@ -280,7 +285,8 @@ What that means in practice:
 
 | Problem | Fix |
 |---|---|
-| Stuck on "searching" | Turn `bt` on and press the range button to wake them. Close the Leica app on your **phone**, because the binoculars accept only one phone/computer at a time. If you used `--use`, check the name with `--list` (or `--forget`). |
+| Stuck on "searching" | Turn `bt` on and press the range button to wake them. Close the Leica app on your **phone**, because the binoculars accept only one phone/computer at a time. If you used `--use`, run `--list` to check, or `--forget`. The app prints a reminder every 30 s while it searches. |
+| Only one program at a time | Don't run two copies of `geovid.py` against the same binoculars. Shots fired by both collide and come back slow or incomplete. |
 | `error: GPro… not found` | Same as above. `--once` gives up after 60 s. The live view keeps waiting. |
 | Disconnects after a few minutes | The binoculars sleep after the `aOff` time (1/3/5 min). The app reconnects automatically when you press the range button. |
 | `--- no target ---` | Normal: the laser got no return (sky, too far, too close). Inclination and heading are still valid. |

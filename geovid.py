@@ -30,7 +30,8 @@ UART_SVC = "49535343-fe7d-4ae5-8fa9-9fafd205e455"
 TX_CHAR = "0000fff1-0000-1000-8000-00805f9b34fb"   # host -> device (write)
 RX_CHAR = "0000fff2-0000-1000-8000-00805f9b34fb"   # device -> host (notify)
 GAP_SVC = "00001800-0000-1000-8000-00805f9b34fb"   # how macOS indexes an already-connected Geovid
-NAME_PREFIX = "GPro"
+# Advertised names: "GPro<serial>" normally, "HG-<last 3 MAC bytes>" right after power-up.
+NAME_PREFIXES = ("GPro", "HG-")
 YD = 0.9144
 CONFIG = Path(__file__).with_name("geovid.json")    # remembered device (see --use / --forget)
 CSV_HEADER = ["time", "range_m", "inclination_deg", "azimuth_deg", "source", "raw"]
@@ -92,7 +93,7 @@ def with_checksum(cmd: str) -> bytes:
 
 
 def _is_geovid(name: Optional[str]) -> bool:
-    return (name or "").startswith(NAME_PREFIX)
+    return (name or "").startswith(NAME_PREFIXES)
 
 
 # --------------------------------------------------------------------------- device
@@ -110,14 +111,14 @@ async def _connected_devices() -> list:
 async def discover(seconds: float = 6.0) -> list[tuple[str, str, Optional[int]]]:
     """List nearby Geovids as (name, address, rssi). Includes ones already
     connected to this Mac (they don't advertise while connected)."""
-    found: dict[str, tuple[str, str, Optional[int]]] = {}
+    found: dict[str, tuple[str, str, Optional[int]]] = {}      # keyed by address
     for d in await _connected_devices():
         if _is_geovid(d.name):
-            found[d.name] = (d.name, d.address, None)
+            found[d.address] = (d.name, d.address, None)
     for d, adv in (await BleakScanner.discover(timeout=seconds, return_adv=True)).values():
         name = adv.local_name or d.name
         if _is_geovid(name):
-            found[name] = (name, d.address, adv.rssi)
+            found[d.address] = (name, d.address, adv.rssi)
     return sorted(found.values())
 
 
@@ -125,15 +126,16 @@ class Geovid:
     """One connection to a Geovid Pro.
 
         g = Geovid()
-        await g.connect()                 # or Geovid(name="GPro123456")
+        await g.connect()                 # or Geovid("GPro123456") / Geovid(address=...)
         m = await g.measure()             # remote shot
         async for m in g.measurements():  # every shot (button or remote)
             ...
     """
 
-    def __init__(self, name: Optional[str] = None,
+    def __init__(self, name: Optional[str] = None, address: Optional[str] = None,
                  on_line: Optional[Callable[[str], None]] = None):
-        self.want_name = name            # None = first Geovid found
+        self.want_name = name            # match this name ...
+        self.want_address = address      # ... or this address; neither = first Geovid found
         self.name = ""
         self.on_line = on_line           # callback for every raw protocol line
         self.client: Optional[BleakClient] = None
@@ -141,29 +143,42 @@ class Geovid:
         self._buf = bytearray()
         self._queue: asyncio.Queue[Measurement] = asyncio.Queue()
         self._last_cm: Optional[int] = None
+        self._last_disp: Optional[float] = None
         self._pending_lg: Optional[asyncio.TimerHandle] = None
 
-    def _match(self, name: Optional[str]) -> bool:
-        return name == self.want_name if self.want_name else _is_geovid(name)
+    def _match(self, name: Optional[str], address: str) -> bool:
+        if self.want_name or self.want_address:
+            return ((self.want_address is not None and address.upper() == self.want_address.upper())
+                    or (self.want_name is not None and name == self.want_name))
+        return _is_geovid(name)
 
     async def find(self, timeout: float = 300.0):
-        """Wait for the device: already connected to this Mac, or advertising."""
+        """Wait for the device: already connected to this Mac, or advertising.
+        Returns (device, current_name)."""
         deadline = time.time() + timeout
+        names: dict[str, str] = {}
         while time.time() < deadline:
             for d in await _connected_devices():
-                if self._match(d.name):
-                    return d
+                if self._match(d.name, d.address):
+                    return d, d.name
+
+            def flt(d, a):
+                name = a.local_name or d.name      # advertised name beats macOS' cached one
+                if self._match(name, d.address):
+                    names[d.address] = name
+                    return True
+                return False
+
             dev = await BleakScanner.find_device_by_filter(
-                lambda d, a: self._match(a.local_name or d.name),
-                timeout=min(4.0, max(0.5, deadline - time.time())))
+                flt, timeout=min(4.0, max(0.5, deadline - time.time())))
             if dev:
-                return dev
-        return None
+                return dev, names.get(dev.address) or dev.name
+        return None, None
 
     async def connect(self, timeout: float = 300.0):
-        device = await self.find(timeout)
+        device, current_name = await self.find(timeout)
         if device is None:
-            who = self.want_name or "Geovid"
+            who = self.want_name or self.want_address or "Geovid"
             raise RuntimeError(f"{who} not found (bt On? press the range button to wake it)")
         loop = asyncio.get_running_loop()
         self.disconnected = asyncio.Event()
@@ -172,8 +187,10 @@ class Geovid:
             disconnected_callback=lambda _: loop.call_soon_threadsafe(self.disconnected.set))
         await self.client.connect()
         await self.client.start_notify(RX_CHAR, self._on_notify)
-        self.name = device.name or self.want_name or ""
-        await self.send(f":DU,{unlock_code(self.name)}")   # unlock session
+        # The unlock code must be computed from the name the device is advertising
+        # right now (a stale name re-locks it).
+        self.name = current_name or ""
+        await self.send(f":DU,{unlock_code(self.name)}")
         await asyncio.sleep(0.3)
         return device
 
@@ -225,6 +242,7 @@ class Geovid:
                 disp = float(f[0].split("/")[1])
             except (IndexError, ValueError):
                 self._last_cm, disp = None, None
+            self._last_disp = disp
             # ':SL' (with inclination/heading) normally follows within ~0.2 s. If it never
             # comes (seen when the binoculars are idle/low power), report the range alone.
             if self._pending_lg:
@@ -239,6 +257,9 @@ class Geovid:
                 rng, incl, az = float(f[0]), float(f[8]), float(f[9])
             except ValueError:
                 return
+            # ':LG' is authoritative for range; ':SL' field 0 reads 0.00 in some device states.
+            if self._last_disp is not None:
+                rng = self._last_disp
             if self._last_cm:
                 range_m = self._last_cm / 100.0
             elif rng > 0:
@@ -249,11 +270,11 @@ class Geovid:
                 t=time.time(), range_m=range_m, range_display=rng,
                 inclination_deg=incl, azimuth_deg=az % 360.0,
                 ballistic=f[1:8], raw=line))
-            self._last_cm = None
+            self._last_cm = self._last_disp = None
 
     def _lg_only(self, cm: Optional[int], disp: Optional[float], line: str):
         self._pending_lg = None
-        self._last_cm = None
+        self._last_cm = self._last_disp = None
         self._queue.put_nowait(Measurement(
             t=time.time(), range_m=cm / 100.0 if cm else None, range_display=disp,
             inclination_deg=None, azimuth_deg=None, ballistic=[], raw=line))
@@ -261,18 +282,26 @@ class Geovid:
 
 # --------------------------------------------------------------------------- remembered device
 
-def saved_device() -> Optional[str]:
+def saved_device() -> dict:
+    """{'name': ..., 'address': ...} of the remembered device, or {}."""
     try:
-        return json.loads(CONFIG.read_text()).get("device") or None
+        d = json.loads(CONFIG.read_text())
+        if "device" in d and "name" not in d:          # older format
+            d["name"] = d["device"]
+        return {k: d[k] for k in ("name", "address") if d.get(k)}
     except (OSError, ValueError):
-        return None
+        return {}
 
 
-def save_device(name: Optional[str]):
-    if name:
-        CONFIG.write_text(json.dumps({"device": name}, indent=2) + "\n")
+def save_device(dev: Optional[dict]):
+    if dev:
+        CONFIG.write_text(json.dumps(dev, indent=2) + "\n")
     elif CONFIG.exists():
         CONFIG.unlink()
+
+
+def _looks_like_address(s: str) -> bool:
+    return (len(s) == 17 and s.count(":") == 5) or (len(s) == 36 and s.count("-") == 4)
 
 
 # --------------------------------------------------------------------------- CLI
@@ -311,7 +340,7 @@ examples:
 
 devices:
   geovid.py --list                  show Geovids in range
-  geovid.py --use GPro123456        always connect to this one
+  geovid.py --use GPro123456        always connect to this one (name or address)
   geovid.py --device GPro654321     use another one just this time
   geovid.py --forget                connect to the first Geovid found again
 """
@@ -332,8 +361,8 @@ def parse_args():
     rng.add_argument("--every", type=float, metavar="SEC", help="fire a remote shot every SEC seconds")
     dev = ap.add_argument_group("device selection")
     dev.add_argument("--list", action="store_true", help="list Geovids in range and exit")
-    dev.add_argument("--device", metavar="NAME", help="connect to this device (e.g. GPro123456) this time")
-    dev.add_argument("--use", metavar="NAME", help="remember NAME as the default device and exit")
+    dev.add_argument("--device", metavar="ID", help="connect to this device (name like GPro123456, or address) this time")
+    dev.add_argument("--use", metavar="ID", help="remember this device (name or address) as the default and exit")
     dev.add_argument("--forget", action="store_true", help="forget the remembered device and exit")
     args = ap.parse_args()
     if args.every is not None and args.every <= 0:
@@ -352,12 +381,33 @@ async def cmd_list():
         return
     for name, addr, rssi in devices:
         state = "connected to this Mac" if rssi is None else f"{rssi} dBm"
-        mark = "  (default)" if name == saved else ""
+        mark = "  (default)" if addr == saved.get("address") or name == saved.get("name") else ""
         print(f"{name:<14} {state:<22} {addr}{mark}")
 
 
-async def cmd_once(name: Optional[str]):
-    g = Geovid(name)
+async def cmd_use(ident: str):
+    """Remember a device. Resolve name <-> address with a scan so it's found even
+    when its advertised name changes (GPro<serial> vs HG-<mac>)."""
+    print("Looking for it (wake the binoculars with the range button)...", file=sys.stderr)
+    for name, addr, _ in await discover():
+        if ident in (name, addr) or ident.upper() == addr.upper():
+            save_device({"name": name, "address": addr})
+            print(f"default device set to {name} ({addr})")
+            return
+    key = "address" if _looks_like_address(ident) else "name"
+    save_device({key: ident})
+    print(f"default device set to {ident} (not in range right now; saved by {key})")
+
+
+def target(args) -> dict:
+    if args.device:
+        return ({"address": args.device} if _looks_like_address(args.device)
+                else {"name": args.device})
+    return saved_device()
+
+
+async def cmd_once(dev: dict):
+    g = Geovid(**dev)
     await g.connect(timeout=60)
     try:
         m = await g.measure(timeout=8)
@@ -383,7 +433,7 @@ class ShotLog:
                          source, m.raw])
 
 
-async def cmd_live(args, name: Optional[str]):
+async def cmd_live(args, dev: dict):
     sock = dest = None
     if args.udp:
         host, port = args.udp.rsplit(":", 1)
@@ -398,19 +448,25 @@ async def cmd_live(args, name: Optional[str]):
 
     print("Leica Geovid live  |  press the range button, or ENTER here for a remote shot"
           "  |  q + ENTER to quit", file=sys.stderr)
-    if name:
-        info(f"device: {name}")
+    if dev:
+        info(f"device: {dev.get('name') or ''} {dev.get('address') or ''}".rstrip())
     last_remote = 0.0
 
     while True:
-        g = Geovid(name, on_line=(lambda l: info(f"raw {l}")) if args.raw else None)
-        info("searching (bt On? press the range button to wake the binoculars)...")
-        try:
-            await g.connect(timeout=3600)
-        except Exception as e:
-            info(f"connect failed: {e} - retrying")
-            await asyncio.sleep(2)
-            continue
+        g = Geovid(**dev, on_line=(lambda l: info(f"raw {l}")) if args.raw else None)
+        info("searching for the binoculars...")
+        waited = 0
+        while True:
+            try:
+                await g.connect(timeout=30)
+                break
+            except RuntimeError:
+                waited += 30
+                info(f"still searching ({waited}s) - press the range button to wake them; "
+                     "check bt is On and the Leica app on your phone isn't connected")
+            except Exception as e:
+                info(f"connect failed: {e} - retrying")
+                await asyncio.sleep(2)
         info(f"connected to {g.name} - ready")
 
         async def remote():
@@ -457,19 +513,17 @@ async def cmd_live(args, name: Optional[str]):
 async def main():
     args = parse_args()
     if args.use:
-        save_device(args.use)
-        print(f"default device set to {args.use}")
-        return
+        return await cmd_use(args.use)
     if args.forget:
         save_device(None)
         print("default device forgotten - will connect to the first Geovid found")
         return
     if args.list:
         return await cmd_list()
-    name = args.device or saved_device()
+    dev = target(args)
     if args.once:
-        return await cmd_once(name)
-    await cmd_live(args, name)
+        return await cmd_once(dev)
+    await cmd_live(args, dev)
 
 
 if __name__ == "__main__":
