@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local data
+shots.csv
+*.csv
+geovid.json
+
+# Local captures / notes
+tools/logs/
+NOTES.md
+
+.DS_Store
